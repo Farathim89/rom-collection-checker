@@ -188,7 +188,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.open_settings)
         else:
             QTimer.singleShot(0, self.scan)
-        QTimer.singleShot(8000, lambda: self.check_updates(manual=False))
+        import sys  # noqa: PLC0415
+        from ..core.update import FAILED_FLAG  # noqa: PLC0415
+        if FAILED_FLAG not in sys.argv:          # not straight after a failed update (it would ask again)
+            QTimer.singleShot(8000, lambda: self.check_updates(manual=False))
 
     def stop_job(self) -> None:
         if self.worker is not None:
@@ -1008,7 +1011,8 @@ class MainWindow(QMainWindow):
     def install_update(self, rel) -> None:
         import sys  # noqa: PLC0415
         from ..core import update  # noqa: PLC0415
-        target = Path(sys.executable).with_name(Path(sys.executable).name + ".new")
+        target = update.new_path(Path(sys.executable))
+        update.log(f"updating {__version__} -> {rel.version}")
 
         def job(w: Worker):
             mb = lambda n: f"{n / 1048576:.1f}"  # noqa: E731
@@ -1016,20 +1020,49 @@ class MainWindow(QMainWindow):
                 f"Downloading {rel.version}: {mb(d)} of {mb(t)} MB"), lambda: w.stop)
 
         def done(path) -> None:
-            if self.worker is not None:          # a scan or sort still running: stop it, then close
-                self.worker.stop = True
-            update.install(path)
+            try:
+                hand = update.install(path)
+            except OSError as e:
+                self.status.setText("")
+                QMessageBox.warning(self, "Update", f"The new version couldn't start: {e}\n\nAn antivirus program "
+                                    f"may have stopped it. You keep version {__version__}.\n\n"
+                                    f"Details: {update.log_file()}")
+                return
             self.status.setText("Updating - the checker starts again in a moment…")
-            QTimer.singleShot(300, self.close)
+            self._wait_for_update(hand)
+
+        def failed(err) -> None:
+            update.log(f"download failed: {err}")
+            QMessageBox.warning(self, "Update", f"The update failed: {err}")
 
         # its own worker: an update must not wait for (or be refused by) a scan that is running
         w = Worker(job)
         w.signals.progress.connect(self.status.setText)
         w.signals.done.connect(done)
-        w.signals.failed.connect(lambda err: QMessageBox.warning(self, "Update", f"The update failed: {err}"))
+        w.signals.failed.connect(failed)
         self._download_worker = w
         self.status.setText(f"Downloading version {rel.version}…")
         QThreadPool.globalInstance().start(w)
+
+    def _wait_for_update(self, hand) -> None:
+        """The new exe is starting: close once it says it runs (it then swaps the exes and starts again). If it
+        ends or never answers (an antivirus program), this version stays open."""
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+        from ..core import update  # noqa: PLC0415
+        state = hand.state()
+        if state == "waiting":
+            QTimer.singleShot(250, lambda: self._wait_for_update(hand))
+            return
+        if state == "ready":
+            if self.worker is not None:          # a scan or sort still running: stop it, then close
+                self.worker.stop = True
+            self.close()
+            QApplication.instance().quit()
+            return
+        why = hand.give_up()
+        self.status.setText("")
+        QMessageBox.warning(self, "Update", f"The update didn't start: {why}.\n\nAn antivirus program may have "
+                            f"stopped the new version. You keep version {__version__}.\n\nDetails: {update.log_file()}")
 
     def verify_console(self) -> None:
         """The full checksum check for the console shown (games named by their header get verified)."""

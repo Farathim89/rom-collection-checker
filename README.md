@@ -72,7 +72,9 @@ The No-Intro lists (a few MB of text) come from [libretro-database](https://gith
 the app asks before downloading them. For `.7z` it uses 7-Zip (or WinRAR), for `.rar` WinRAR - found by themselves.
 
 The checker updates itself: at every start it asks GitHub for a newer version and asks before updating;
-`ROMCollectionChecker.exe --update` updates straight away.
+`ROMCollectionChecker.exe --update` updates straight away. The downloaded exe puts itself in place (no helper
+scripts); the old one is kept until the new one runs, and comes back if the update fails. What happened is in
+`RomChecker-data\update.log`.
 
 ## From source
 ```

@@ -207,6 +207,95 @@ def test_update_versions():
     assert not update.can_update()      # from source there is no exe to swap
 
 
+class _Proc:
+    """Stands in for a started process: poll() is None while it runs, else its exit code."""
+    def __init__(self, code=None):
+        self.returncode = code
+
+    def poll(self):
+        return self.returncode
+
+
+def _two_exes(tmp_path):
+    """<folder>\\X.exe (the old version), X.update.exe (the new one) and the data folder (the log goes there)."""
+    (tmp_path / "RomChecker-data").mkdir()
+    (tmp_path / "RomChecker-data" / "settings.json").write_text("{}", encoding="utf-8")
+    target, me = tmp_path / "X.exe", tmp_path / "X.update.exe"
+    target.write_bytes(b"old")
+    me.write_bytes(b"new")
+    return target, me
+
+
+def test_update_swap_puts_the_new_exe_in_place_and_keeps_the_old_until_it_runs(tmp_path, monkeypatch):
+    from app.core import update
+    target, me = _two_exes(tmp_path)
+    started = []
+
+    def run(exe, *args):
+        started.append((exe.name, args[0]))
+        assert update.old_path(target).read_bytes() == b"old"            # the old one is still there meanwhile
+        assert update.signal(args[1])                                     # the new version says it's up
+        return _Proc()
+
+    assert update.swap(me, target, run) == 0
+    assert started == [("X.exe", update.DONE_FLAG)]
+    assert target.read_bytes() == b"new" and not me.exists()
+    monkeypatch.setattr(update.tempfile, "gettempdir", lambda: str(tmp_path / "temp"))
+    assert update.clean_leftovers(target, tries=1) == []                 # the new version removes the old one
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["RomChecker-data", "X.exe"]
+    assert (tmp_path / "RomChecker-data" / "settings.json").read_text(encoding="utf-8") == "{}"
+    text = (tmp_path / "RomChecker-data" / "update.log").read_text(encoding="utf-8")
+    assert "update done" in text and "removed X.old.exe" in text
+
+
+def test_update_swap_without_the_new_exe_starts_the_old_one_again(tmp_path):
+    from app.core import update
+    target, me = _two_exes(tmp_path)
+    me.unlink()                                                           # an antivirus program took it
+    started = []
+    assert update.swap(me, target, lambda exe, *a: started.append((exe.name, a)) or _Proc()) == 1
+    assert target.read_bytes() == b"old" and not update.old_path(target).exists()
+    assert started == [("X.exe", (update.FAILED_FLAG,))]
+    assert "update failed" in (tmp_path / "RomChecker-data" / "update.log").read_text(encoding="utf-8")
+
+
+def test_update_swap_puts_the_old_exe_back_when_the_new_one_ends_at_once(tmp_path):
+    from app.core import update
+    target, me = _two_exes(tmp_path)
+    started = []
+
+    def run(exe, *args):
+        started.append((exe.read_bytes(), args[0]))
+        return _Proc(3 if args[0] == update.DONE_FLAG else None)          # "Failed to load Python DLL"
+
+    assert update.swap(me, target, run) == 1
+    assert started == [(b"new", update.DONE_FLAG), (b"old", update.FAILED_FLAG)]
+    assert target.read_bytes() == b"old" and me.read_bytes() == b"new" and not update.old_path(target).exists()
+
+
+def test_update_swap_puts_the_old_exe_back_when_the_new_one_cant_start(tmp_path):
+    from app.core import update
+    target, me = _two_exes(tmp_path)
+
+    def run(exe, *args):
+        if args[0] == update.DONE_FLAG:
+            exe.unlink()                                                  # quarantined as it starts
+            raise OSError(225, "Operation did not complete successfully because the file contains a virus")
+        return _Proc()
+
+    assert update.swap(me, target, run) == 1
+    assert target.read_bytes() == b"old" and not update.old_path(target).exists()
+
+
+def test_update_finish_only_swaps_its_own_exe(tmp_path):
+    from app.core import update
+    target, _me = _two_exes(tmp_path)
+    # from source sys.executable is python.exe, not X.update.exe: nothing is renamed
+    assert update.finish(["checker", update.FINISH_FLAG, str(target), "--wait", "1"]) == 2
+    assert target.read_bytes() == b"old"
+    assert "nothing changed" in (tmp_path / "RomChecker-data" / "update.log").read_text(encoding="utf-8")
+
+
 def test_every_module_imports():
     """The window modules too (a syntax error there is otherwise only found by starting the app)."""
     import importlib
